@@ -174,6 +174,7 @@
 
     <script>
         let client = null;
+let mqttAttemptSeq = 0;
         const baseTopic = 'Arudam_mqtt';
         
         // Konfigurasi Relay dengan File Gambar PNG
@@ -191,24 +192,72 @@
         function toggleConfig() { document.getElementById('configSection').classList.toggle('show'); }
 
         function connectMQTT() {
-            const broker = document.getElementById('brokerUrl').value;
+    const broker = document.getElementById('brokerUrl').value.trim().replace('wss://', '').replace('ws://', '').split('/')[0];
+    const urls = [`wss://${broker}:8084/mqtt`, `wss://${broker}:8083/mqtt`, `wss://${broker}:443/mqtt`, `wss://${broker}:8084/`];
+    const attemptId = ++mqttAttemptSeq;
+    let urlIndex = 0;
+    let lastError = '';
+    if (client) { const oldClient = client; client = null; oldClient.end(true); }
+    const tryNextUrl = () => {
+        if (attemptId !== mqttAttemptSeq) return;
+        if (urlIndex >= urls.length) {
+            client = null;
+            updateUIStatus('disconnected', 'Gagal terhubung ke semua alamat broker (' + urls.join(', ') + ').' + (lastError ? ' Error terakhir: ' + lastError : '') + ' Periksa broker, port, dan koneksi internet.');
+            return;
+        }
             const port = document.getElementById('brokerPort').value;
             const user = document.getElementById('mqttUser').value;
             const pass = document.getElementById('mqttPass').value;
 
-            client = mqtt.connect(`wss://${broker}:${port}/mqtt`, { 
+        const url = urls[urlIndex++];
+        let settled = false;
+        let connected = false;
+        updateUIStatus('disconnected', 'Menghubungkan ke ' + url + ' (' + urlIndex + '/' + urls.length + ')...');
+        const thisClient = mqtt.connect(url, {
                 username: user, password: pass, 
-                clientId: 'web_' + Math.random().toString(16).substr(2, 8) 
+            clientId: 'web_' + Math.random().toString(16).substr(2, 8),
+            reconnectPeriod: 0,
+            connectTimeout: 8000
             });
 
-            client.on('connect', () => {
-                updateUIStatus('connected');
+        client = thisClient;
+        const fail = (message) => {
+            if (settled || connected || attemptId !== mqttAttemptSeq || client !== thisClient) return;
+            settled = true;
+            clearTimeout(timer);
+            lastError = message;
+            updateUIStatus('disconnected', 'Gagal ke ' + url + ': ' + message + (urlIndex < urls.length ? ' Mencoba alamat berikutnya...' : ''));
+            thisClient.end(true);
+            tryNextUrl();
+        };
+        const authFail = (message) => {
+            if (settled || attemptId !== mqttAttemptSeq) return;
+            settled = true;
+            clearTimeout(timer);
+            mqttAttemptSeq++;
+            client = null;
+            updateUIStatus('disconnected', 'Login ditolak oleh broker di ' + url + ': username/password ditolak (' + message + '). Periksa username dan password di Config.');
+            thisClient.end(true);
+        };
+        const isAuthError = (err) => {
+            const text = ((err && err.message) || String(err || '')).toLowerCase();
+            return (err && (err.code === 4 || err.code === 5)) || text.includes('not authorized') || text.includes('bad user') || text.includes('bad username') || text.includes('unauthorized') || text.includes('authentication') || text.includes('invalid credentials');
+        };
+        const timer = setTimeout(() => fail('Timeout saat menghubungkan ke ' + url), 10000);
+        thisClient.on('connect', () => {
+            connected = true;
+            settled = true;
+            clearTimeout(timer);
+            if (attemptId !== mqttAttemptSeq || client !== thisClient) return;
+            thisClient.options.reconnectPeriod = 3000;
+            updateUIStatus('connected', 'Connected: ' + url);
+            console.log('MQTT terhubung ke ' + url);
                 relays.forEach(r => client.subscribe(`${baseTopic}/${r.topic}`));
                 client.subscribe(`${baseTopic}/Suhu`);
                 client.subscribe(`${baseTopic}/kebakaran`);
             });
 
-            client.on('message', (topic, msg) => {
+        thisClient.on('message', (topic, msg) => {
                 const payload = msg.toString();
                 if(topic.includes('Suhu')) document.getElementById('temperature').textContent = payload + '°C';
                 if(topic.includes('kebakaran')) document.getElementById('fireStatus').textContent = payload;
@@ -221,10 +270,43 @@
                 });
             });
             
-            client.on('close', () => updateUIStatus('disconnected'));
+        thisClient.on('error', (err) => {
+            const message = (err && err.message) || String(err || 'Error tidak diketahui');
+            console.error('MQTT error di ' + url + ':', err);
+            if (isAuthError(err)) {
+                authFail(message);
+            } else if (!connected) {
+                fail(message);
+            } else {
+                updateUIStatus('disconnected', 'Error MQTT di ' + url + ': ' + message);
+            }
+        });
+        thisClient.on('offline', () => {
+            if (attemptId !== mqttAttemptSeq || client !== thisClient) return;
+            updateUIStatus('disconnected', 'Offline dari ' + url + (connected ? '. Koneksi terputus, mencoba menghubungkan ulang...' : '. Menunggu respons broker...'));
+        });
+        thisClient.on('reconnect', () => {
+            if (attemptId !== mqttAttemptSeq || client !== thisClient) return;
+            updateUIStatus('disconnected', 'Menghubungkan ulang ke ' + url + '...');
+        });
+        thisClient.on('close', () => {
+            if (attemptId !== mqttAttemptSeq || client !== thisClient) return;
+            if (!connected) {
+                fail('Koneksi ditutup sebelum terhubung ke ' + url);
+            } else {
+                connected = false;
+                updateUIStatus('disconnected', 'Disconnected dari ' + url);
+            }
+        });
+    };
+    tryNextUrl();
         }
 
-        function disconnectMQTT() { if(client) client.end(); }
+function disconnectMQTT() {
+    mqttAttemptSeq++;
+    if (client) { const oldClient = client; client = null; oldClient.end(true); }
+    updateUIStatus('disconnected', 'Disconnected');
+}
 
         function toggleRelay(relay) {
             if(!client?.connected) return alert("Connect MQTT Dulu!");
@@ -277,9 +359,9 @@
             document.getElementById('costPerHour').textContent = `Rp ${onCount * 150}`;
         }
 
-        function updateUIStatus(s) {
+function updateUIStatus(s, message) {
             document.getElementById('mqttStatus').className = 'mqtt-status ' + s;
-            document.getElementById('statusText').textContent = s.toUpperCase();
+    document.getElementById('statusText').textContent = message || s.toUpperCase();
             document.getElementById('connectBtn').style.display = s === 'connected' ? 'none' : 'inline-block';
             document.getElementById('disconnectBtn').style.display = s === 'connected' ? 'inline-block' : 'none';
         }
